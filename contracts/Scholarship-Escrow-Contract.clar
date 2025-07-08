@@ -8,6 +8,11 @@
 (define-constant ERR_INVALID_DURATION (err u106))
 (define-constant ERR_SCHOLARSHIP_EXPIRED (err u107))
 
+(define-constant ERR_MILESTONE_NOT_FOUND (err u201))
+(define-constant ERR_ALREADY_COMPLETED (err u202))
+(define-constant ERR_INSUFFICIENT_FUNDS (err u203))
+(define-constant ERR_INVALID_MILESTONE (err u204))
+
 (define-map scholarships
   { student: principal }
   {
@@ -255,4 +260,144 @@
 
 (define-read-only (get-contract-balance)
   (var-get contract-balance)
+)
+
+
+(define-map milestone-scholarships
+  { student: principal }
+  {
+    sponsor: principal,
+    total-milestone-funds: uint,
+    released-milestone-funds: uint,
+    active: bool
+  }
+)
+
+(define-map milestones
+  { student: principal, milestone-id: uint }
+  {
+    description: (string-ascii 100),
+    reward-amount: uint,
+    completed: bool,
+    verified-by: (optional principal),
+    completion-block: (optional uint)
+  }
+)
+
+(define-map milestone-counters { student: principal } uint)
+(define-map authorized-milestone-verifiers principal bool)
+(define-data-var contract-owner principal tx-sender)
+
+(define-public (create-milestone-scholarship (student principal) (milestone-funds uint))
+  (let ((existing (map-get? milestone-scholarships { student: student })))
+    (asserts! (is-none existing) ERR_ALREADY_COMPLETED)
+    (asserts! (> milestone-funds u0) ERR_INVALID_MILESTONE)
+    
+    (try! (stx-transfer? milestone-funds tx-sender (as-contract tx-sender)))
+    
+    (map-set milestone-scholarships
+      { student: student }
+      {
+        sponsor: tx-sender,
+        total-milestone-funds: milestone-funds,
+        released-milestone-funds: u0,
+        active: true
+      }
+    )
+    (map-set milestone-counters { student: student } u0)
+    (ok true)
+  )
+)
+
+(define-public (add-milestone (student principal) (description (string-ascii 100)) (reward-amount uint))
+  (let (
+    (scholarship (unwrap! (map-get? milestone-scholarships { student: student }) ERR_MILESTONE_NOT_FOUND))
+    (current-count (default-to u0 (map-get? milestone-counters { student: student })))
+    (next-id (+ current-count u1))
+  )
+    (asserts! (is-eq tx-sender (get sponsor scholarship)) ERR_UNAUTHORIZED)
+    (asserts! (get active scholarship) ERR_MILESTONE_NOT_FOUND)
+    (asserts! (<= (+ (get released-milestone-funds scholarship) reward-amount) 
+                  (get total-milestone-funds scholarship)) ERR_INSUFFICIENT_FUNDS)
+    
+    (map-set milestones
+      { student: student, milestone-id: next-id }
+      {
+        description: description,
+        reward-amount: reward-amount,
+        completed: false,
+        verified-by: none,
+        completion-block: none
+      }
+    )
+    (map-set milestone-counters { student: student } next-id)
+    (ok next-id)
+  )
+)
+
+(define-public (complete-milestone (student principal) (milestone-id uint))
+  (let (
+    (scholarship (unwrap! (map-get? milestone-scholarships { student: student }) ERR_MILESTONE_NOT_FOUND))
+    (milestone (unwrap! (map-get? milestones { student: student, milestone-id: milestone-id }) ERR_MILESTONE_NOT_FOUND))
+  )
+    (asserts! (or 
+      (is-eq tx-sender (var-get contract-owner))
+      (default-to false (map-get? authorized-milestone-verifiers tx-sender))
+      (is-eq tx-sender (get sponsor scholarship))
+    ) ERR_UNAUTHORIZED)
+    (asserts! (not (get completed milestone)) ERR_ALREADY_COMPLETED)
+    (asserts! (get active scholarship) ERR_MILESTONE_NOT_FOUND)
+    
+    (map-set milestones
+      { student: student, milestone-id: milestone-id }
+      (merge milestone {
+        completed: true,
+        verified-by: (some tx-sender),
+        completion-block: (some stacks-block-height)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (claim-milestone-reward (student principal) (milestone-id uint))
+  (let (
+    (scholarship (unwrap! (map-get? milestone-scholarships { student: student }) ERR_MILESTONE_NOT_FOUND))
+    (milestone (unwrap! (map-get? milestones { student: student, milestone-id: milestone-id }) ERR_MILESTONE_NOT_FOUND))
+    (reward-amount (get reward-amount milestone))
+  )
+    (asserts! (is-eq tx-sender student) ERR_UNAUTHORIZED)
+    (asserts! (get completed milestone) ERR_MILESTONE_NOT_FOUND)
+    (asserts! (get active scholarship) ERR_MILESTONE_NOT_FOUND)
+    
+    (try! (as-contract (stx-transfer? reward-amount tx-sender student)))
+    
+    (map-set milestone-scholarships
+      { student: student }
+      (merge scholarship {
+        released-milestone-funds: (+ (get released-milestone-funds scholarship) reward-amount)
+      })
+    )
+    (ok reward-amount)
+  )
+)
+
+(define-public (add-milestone-verifier (verifier principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    (map-set authorized-milestone-verifiers verifier true)
+    (ok true)
+  )
+)
+
+(define-read-only (get-milestone-scholarship (student principal))
+  (map-get? milestone-scholarships { student: student })
+)
+
+(define-read-only (get-milestone (student principal) (milestone-id uint))
+  (map-get? milestones { student: student, milestone-id: milestone-id })
+)
+
+(define-read-only (get-milestone-count (student principal))
+  (default-to u0 (map-get? milestone-counters { student: student }))
 )
